@@ -4,12 +4,14 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+
 def _find_repo_root() -> Path:
     here = Path(__file__).resolve().parent
     for candidate in (here, *here.parents):
         if (candidate / "scripts" / "fetch_data" / "unified_fetch_cards_enrich.py").exists():
             return candidate
     return here
+
 
 REPO_ROOT = _find_repo_root()
 FETCH_SCRIPT = REPO_ROOT / "scripts" / "fetch_data" / "unified_fetch_cards_enrich.py"
@@ -23,11 +25,11 @@ for env_name in (".env", ".env.local"):
 CARD_TABLE = "cards_card_details"
 SET_TABLE = "cards_set_details"
 
-# Map logical fields -> exact DB column names in public.cards_card_details
+# Exact column mapping for public.cards_card_details
 COL_MAP = {
-    "is_trainer": "is_trainer",                         # verify vs. supertype = 'Trainer'
-    "cameo_frequency": "cameo_frequency",               # verify vs. pokemon_cameo_count
-    "cameo_pokemon": "cameo_pokemon",                   # verify vs. cameo_pokemon_entities
+    "is_trainer": "is_trainer",
+    "cameo_frequency": "cameo_frequency",
+    "cameo_pokemon": "cameo_pokemon",
     "rotation_angle": "rotation_angle",
     "is_shiny": "is_shiny",
     "is_primary_mythical": "is_primary_mythical",
@@ -38,15 +40,17 @@ COL_MAP = {
     "sublegendary_cameo_count": "sublegendary_cameo_count",
     "human_cameo": "human_cameo",
     "human_cameo_entities": "human_cameo_entities",
-    # Optional companion count column (toggle True only if present in your table)
     "human_cameo_count": "human_cameo_count",
 }
-WRITE_HUMAN_CAMEO_COUNT = True
+# Disabled: public.cards_card_details has no human_cameo_count column.
+# Kept as a module constant because app.py imports it.
+WRITE_HUMAN_CAMEO_COUNT = False
 
 # Hard allowlist for manual editor updates (prices/images are structurally unreachable)
 EDITABLE_COLUMNS: frozenset[str] = frozenset(
     v for k, v in COL_MAP.items() if k != "human_cameo_count" or WRITE_HUMAN_CAMEO_COUNT
 )
+
 
 def _read_setting(*names: str) -> str:
     for name in names:
@@ -63,6 +67,7 @@ def _read_setting(*names: str) -> str:
         pass
     return ""
 
+
 def get_supabase_credentials() -> tuple[str, str]:
     """Resolve URL and privileged write key across env vars and st.secrets."""
     url = _read_setting("SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL")
@@ -73,6 +78,7 @@ def get_supabase_credentials() -> tuple[str, str]:
             "in .env, .env.local, or Streamlit Secrets."
         )
     return url, key
+
 
 def get_admin_passcode() -> str:
     return _read_setting("LABELLER_PASSCODE")

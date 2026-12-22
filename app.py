@@ -226,7 +226,7 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
                 COL_MAP["is_trainer"]: is_trainer,
                 COL_MAP["is_shiny"]: is_shiny,
                 COL_MAP["rotation_angle"]: int(rotation_angle),
-                COL_MAP["cameo_pokemon"]: cameo_list,
+                COL_MAP["cameo_pokemon"]: cameo_list or None,
                 COL_MAP["cameo_frequency"]: int(cameo_frequency),
                 COL_MAP["is_primary_mythical"]: is_myth,
                 COL_MAP["is_primary_legendary"]: is_leg,
