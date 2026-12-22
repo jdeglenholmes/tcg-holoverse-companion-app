@@ -1,3 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 streamlit>=1.50.0
 supabase>=2.10.0
 python-dotenv>=1.0.0
@@ -5,4 +6,5 @@ pandas>=2.2.0
 pillow>=10.0.0
 requests>=2.32.0
 torch>=2.6.0
+torchvision
 open_clip_torch>=4.2.1
