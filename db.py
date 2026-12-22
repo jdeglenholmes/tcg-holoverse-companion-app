@@ -5,6 +5,7 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from postgrest.exceptions import APIError
 from supabase import Client, create_client
 
 from config import (
@@ -40,20 +41,33 @@ def _fetch_all(query_builder, page_size: int = 1000) -> list[dict[str, Any]]:
     return rows
 
 
-@st.cache_data(ttl=120, max_entries=4)
-def load_sets_with_progress() -> pd.DataFrame:
-    sb = get_client()
+def _normalise_sets_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    for col in ("db_cards", "missing_clip", "with_cameo"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    for col in ("canonical_image_url", "canonical_card_name", "series", "release_date"):
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("").astype(str)
+    return df.sort_values(
+        by=["release_date", "set_id"],
+        ascending=[False, True],
+        na_position="last",
+    ).reset_index(drop=True)
+
+
+def _load_sets_python_fallback(sb: Client) -> pd.DataFrame:
     sets_data = _fetch_all(
         sb.table(SET_TABLE)
         .select("set_id, name, release_date, series, total_cards")
         .order("set_id")
     )
-    # Lightweight scan for completion badges
     cards_data = _fetch_all(
         sb.table(CARD_TABLE)
         .select(
-            f"set_id, clip_text_alignment_score, {COL_MAP['rotation_angle']}, "
-            f"{COL_MAP['cameo_pokemon']}, {COL_MAP['human_cameo']}"
+            f"card_id, set_id, name, image_url, market_price, cardmarket_price, "
+            f"clip_text_alignment_score, {COL_MAP['cameo_pokemon']}, {COL_MAP['human_cameo']}"
         )
         .order("card_id")
     )
@@ -66,30 +80,68 @@ def load_sets_with_progress() -> pd.DataFrame:
         df_sets["db_cards"] = 0
         df_sets["missing_clip"] = 0
         df_sets["with_cameo"] = 0
-        return df_sets
+        df_sets["canonical_image_url"] = ""
+        df_sets["canonical_card_name"] = ""
+        return _normalise_sets_df(df_sets)
 
     df_cards["missing_clip"] = df_cards["clip_text_alignment_score"].isna()
     df_cards["has_cameo"] = (
         df_cards[COL_MAP["cameo_pokemon"]].apply(
-            lambda x: isinstance(x, (list, dict)) and len(x) > 0
+            lambda x: isinstance(x, list) and len(x) > 0
         )
         | df_cards[COL_MAP["human_cameo"]].fillna(False).astype(bool)
     )
-    agg = (
-        df_cards.groupby("set_id", as_index=False)
-        .agg(
-            db_cards=("set_id", "size"),
-            missing_clip=("missing_clip", "sum"),
-            with_cameo=("has_cameo", "sum"),
+    agg = df_cards.groupby("set_id", as_index=False).agg(
+        db_cards=("set_id", "size"),
+        missing_clip=("missing_clip", "sum"),
+        with_cameo=("has_cameo", "sum"),
+    )
+
+    valid_img = df_cards[
+        df_cards["image_url"].fillna("").astype(str).str.strip().ne("")
+    ].copy()
+    if not valid_img.empty:
+        mp = pd.to_numeric(valid_img["market_price"], errors="coerce").fillna(0.0)
+        cm = pd.to_numeric(valid_img["cardmarket_price"], errors="coerce").fillna(0.0)
+        valid_img["_rank_price"] = pd.concat([mp, cm], axis=1).max(axis=1)
+        canonical = (
+            valid_img.sort_values(
+                by=["set_id", "_rank_price", "card_id"],
+                ascending=[True, False, True],
+            )
+            .drop_duplicates(subset=["set_id"], keep="first")[
+                ["set_id", "image_url", "name"]
+            ]
+            .rename(
+                columns={
+                    "image_url": "canonical_image_url",
+                    "name": "canonical_card_name",
+                }
+            )
         )
+    else:
+        canonical = pd.DataFrame(
+            columns=["set_id", "canonical_image_url", "canonical_card_name"]
+        )
+
+    merged = df_sets.merge(agg, on="set_id", how="left").merge(
+        canonical, on="set_id", how="left"
     )
-    merged = df_sets.merge(agg, on="set_id", how="left")
-    merged[["db_cards", "missing_clip", "with_cameo"]] = (
-        merged[["db_cards", "missing_clip", "with_cameo"]].fillna(0).astype(int)
-    )
-    return merged.sort_values("release_date", ascending=False, na_position="last")
+    return _normalise_sets_df(merged)
 
 
+@st.cache_data(ttl=300, max_entries=4)
+def load_sets_with_progress() -> pd.DataFrame:
+    """Single-round-trip RPC summary with automatic Python fallback."""
+    sb = get_client()
+    try:
+        resp = sb.rpc("get_labeller_set_summary", {}).execute()
+        return _normalise_sets_df(pd.DataFrame(resp.data or []))
+    except APIError:
+        return _load_sets_python_fallback(sb)
+
+
+@st.cache_data(ttl=300, max_entries=16)
 def load_cards_for_set(set_id: str) -> list[dict[str, Any]]:
     sb = get_client()
     base_cols = [

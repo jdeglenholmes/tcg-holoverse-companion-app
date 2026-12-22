@@ -6,3 +6,19 @@ gatherUsageStats = false
 
 [theme]
 base = "dark"
+primaryColor = "#38bdf8"
+backgroundColor = "#060b14"
+secondaryBackgroundColor = "#0f172a"
+codeBackgroundColor = "#0b1220"
+textColor = "#f0f9ff"
+linkColor = "#38bdf8"
+borderColor = "#1e293b"
+showWidgetBorder = true
+baseRadius = "0.625rem"
+buttonRadius = "0.5rem"
+baseFontSize = 14
+paddingTop = "1.25rem"
+paddingBottom = "4.5rem"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700;800&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap"
