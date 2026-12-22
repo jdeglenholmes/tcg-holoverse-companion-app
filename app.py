@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import math
 import subprocess
 import sys
@@ -26,12 +27,12 @@ from db import (
 st.set_page_config(page_title="TCG Holoverse Labeller", layout="wide")
 
 
-# ---------- Single-operator passcode gate ----------
+# ---------- Single-operator passcode gate (fail-closed) ----------
 def require_admin_auth() -> None:
     expected = get_admin_passcode()
     if not expected:
-        st.sidebar.warning("LABELLER_PASSCODE not set in .env.local (local open mode).")
-        return
+        st.error("LABELLER_PASSCODE is not configured in Streamlit Secrets or .env.local.")
+        st.stop()
     if st.session_state.get("admin_authed"):
         return
     st.title("TCG Holoverse Labeller")
@@ -73,7 +74,8 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
     prev_id = cards[idx - 1]["card_id"] if idx > 0 else None
     next_id = cards[idx + 1]["card_id"] if idx < len(cards) - 1 else None
 
-    k = lambda name: f"{name}__{card_id}"  # isolated widget keys per card
+    def k(name: str) -> str:
+        return f"{name}__{card_id}"  # isolated widget keys per card
 
     img_col, form_col = st.columns([1, 1.35], gap="large")
 
@@ -81,11 +83,12 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
         current_angle = int(card.get(COL_MAP["rotation_angle"]) or 0)
         preview_url = card.get("image_url") or ""
         if preview_url:
+            safe_url = html.escape(preview_url, quote=True)
             st.markdown(
                 f"""
                 <div style="display:flex;justify-content:center;align-items:center;
                             padding:12px;background:#111;border-radius:10px;min-height:360px;">
-                  <img src="{preview_url}"
+                  <img src="{safe_url}"
                        style="max-width:100%;max-height:460px;border-radius:8px;
                               transform:rotate({current_angle}deg);transition:transform 0.15s;" />
                 </div>
@@ -106,8 +109,9 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
             try:
                 new_score = compute_single_alignment(card)
                 update_clip_score(card_id, new_score)
+                load_sets_with_progress.clear()
                 card["clip_text_alignment_score"] = new_score
-                st.success(f"Saved CLIP score: {new_score:.4f}")
+                st.toast(f"Saved CLIP score: {new_score:.4f}")
                 st.rerun()
             except Exception as exc:
                 st.error(f"CLIP error: {exc}")
@@ -116,9 +120,14 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
         with st.form(key=k("edit_form")):
             st.markdown("#### Core Flags & Orientation")
             c1, c2, c3 = st.columns(3)
+            raw_is_trainer = card.get(COL_MAP["is_trainer"])
             is_trainer = c1.checkbox(
                 "is_trainer",
-                value=bool(card.get(COL_MAP["is_trainer"]) or card.get("supertype") == "Trainer"),
+                value=(
+                    bool(raw_is_trainer)
+                    if raw_is_trainer is not None
+                    else (card.get("supertype") == "Trainer")
+                ),
                 key=k("is_trainer"),
             )
             is_shiny = c2.checkbox(
@@ -205,9 +214,9 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
             )
 
             s1, s2 = st.columns(2)
-            save_only = s1.form_submit_button("Save", use_container_width=True)
+            save_only = s1.form_submit_button("Save", width="stretch")
             save_next = s2.form_submit_button(
-                "Save & Next Card", type="primary", use_container_width=True
+                "Save & Next Card", type="primary", width="stretch"
             )
 
         if save_only or save_next:
@@ -243,11 +252,11 @@ def open_card_editor(cards: list[dict], card_id: str) -> None:
             st.rerun()
 
         nav1, nav2, nav3 = st.columns(3)
-        if nav1.button("← Prev", disabled=prev_id is None, key=k("prev"), use_container_width=True):
+        if nav1.button("← Prev", disabled=prev_id is None, key=k("prev"), width="stretch"):
             st.session_state["selected_card_id"] = prev_id
             st.rerun()
-        nav2.button("Close", key=k("close"), on_click=_close_editor, use_container_width=True)
-        if nav3.button("Next →", disabled=next_id is None, key=k("next"), use_container_width=True):
+        nav2.button("Close", key=k("close"), on_click=_close_editor, width="stretch")
+        if nav3.button("Next →", disabled=next_id is None, key=k("next"), width="stretch"):
             st.session_state["selected_card_id"] = next_id
             st.rerun()
 
@@ -270,6 +279,7 @@ def render_ingest_tab() -> None:
         placeholder="e.g. sv9,sv10",
     ).strip()
 
+    fetch_available = FETCH_SCRIPT.exists()
     cmd = [sys.executable, str(FETCH_SCRIPT), "--stages", "sets,cards,prices,marts"]
     if target_sets:
         cmd.extend(["--sets", target_sets])
@@ -278,9 +288,15 @@ def render_ingest_tab() -> None:
     if apply_changes:
         cmd.append("--apply")
 
-    st.code(" ".join(cmd), language="bash")
+    if fetch_available:
+        st.code(" ".join(cmd), language="bash")
+    else:
+        st.info(
+            f"`{FETCH_SCRIPT.name}` is not present in this repository. "
+            "Run set fetches locally and use this deployed app for labelling."
+        )
 
-    if st.button("Run Fetch Pipeline", type="primary"):
+    if st.button("Run Fetch Pipeline", type="primary", disabled=not fetch_available):
         log_box = st.empty()
         lines: list[str] = []
         with st.status("Running unified_fetch_cards_enrich.py...", expanded=True) as status:
@@ -319,9 +335,17 @@ def render_ingest_tab() -> None:
                 else:
                     msg.info(f"[{i}/{total}] {cid} -> {score:.4f}")
 
-            scored, failed = score_missing_cards(set_ids=set_list, limit=500, progress_cb=_cb)
-            load_sets_with_progress.clear()
-            st.success(f"CLIP batch finished: {scored} scored, {failed} failed.")
+            try:
+                scored, failed = score_missing_cards(set_ids=set_list, limit=500, progress_cb=_cb)
+                load_sets_with_progress.clear()
+                if scored == 0 and failed == 0:
+                    prog.empty()
+                    st.info("No newly inserted cards were missing CLIP scores.")
+                else:
+                    st.success(f"CLIP batch finished: {scored} scored, {failed} failed.")
+            except Exception as exc:
+                prog.empty()
+                st.error(f"CLIP batch aborted: {exc}")
 
     st.divider()
     st.markdown("#### Standalone CLIP Backfill (NULL rows only)")
@@ -332,16 +356,24 @@ def render_ingest_tab() -> None:
         set_list = [s.strip() for s in clip_sets_raw.split(",") if s.strip()] or None
         prog = st.progress(0.0)
         msg = st.empty()
-        scored, failed = score_missing_cards(
-            set_ids=set_list,
-            limit=clip_limit,
-            progress_cb=lambda i, t, cid, sc, er: (
-                prog.progress(i / max(t, 1)),
-                msg.warning(f"{cid}: {er}") if er else msg.info(f"[{i}/{t}] {cid}: {sc:.4f}"),
-            ),
-        )
-        load_sets_with_progress.clear()
-        st.success(f"Done: {scored} scored, {failed} failed.")
+        try:
+            scored, failed = score_missing_cards(
+                set_ids=set_list,
+                limit=clip_limit,
+                progress_cb=lambda i, t, cid, sc, er: (
+                    prog.progress(i / max(t, 1)),
+                    msg.warning(f"{cid}: {er}") if er else msg.info(f"[{i}/{t}] {cid}: {sc:.4f}"),
+                ),
+            )
+            load_sets_with_progress.clear()
+            if scored == 0 and failed == 0:
+                prog.empty()
+                st.info("No cards missing CLIP scores matched that filter.")
+            else:
+                st.success(f"Done: {scored} scored, {failed} failed.")
+        except Exception as exc:
+            prog.empty()
+            st.error(f"CLIP batch aborted: {exc}")
 
 
 # ---------- Tab 2: Labelling Mode (Sets -> Gallery -> Side Drawer) ----------
@@ -379,7 +411,7 @@ def render_labelling_tab() -> None:
                         f"Cards: **{row['db_cards']}** · Missing CLIP: **{row['missing_clip']}** · "
                         f"Cameos tagged: **{row['with_cameo']}**"
                     )
-                    if st.button("Open Gallery", key=f"open_{row['set_id']}", use_container_width=True):
+                    if st.button("Open Gallery", key=f"open_{row['set_id']}", width="stretch"):
                         st.session_state["selected_set_id"] = row["set_id"]
                         st.session_state["gallery_page"] = 1
                         st.rerun()
@@ -393,13 +425,17 @@ def render_labelling_tab() -> None:
         st.rerun()
 
     cards = load_cards_for_set(selected_set)
-    search_card = top2.text_input("Filter card name or ID", label_visibility="collapsed", placeholder="Search card...")
+    search_card = top2.text_input(
+        "Filter card name or ID",
+        label_visibility="collapsed",
+        placeholder="Search card...",
+    )
     quick_filter = top3.selectbox(
         "Filter",
         ["All cards", "Missing CLIP", "No cameos yet", "Shinies only"],
         label_visibility="collapsed",
     )
-    if top4.button("Refresh Gold Marts", use_container_width=True):
+    if top4.button("Refresh Gold Marts", width="stretch"):
         with st.spinner("Calling refresh_all_marts()..."):
             refresh_all_marts()
         st.toast("Gold marts refreshed.")
@@ -408,14 +444,16 @@ def render_labelling_tab() -> None:
     if search_card:
         needle = search_card.lower()
         filtered = [
-            c for c in filtered
+            c
+            for c in filtered
             if needle in (c.get("name") or "").lower() or needle in c["card_id"].lower()
         ]
     if quick_filter == "Missing CLIP":
         filtered = [c for c in filtered if c.get("clip_text_alignment_score") is None]
     elif quick_filter == "No cameos yet":
         filtered = [
-            c for c in filtered
+            c
+            for c in filtered
             if not (c.get(COL_MAP["cameo_pokemon"]) or []) and not c.get(COL_MAP["human_cameo"])
         ]
     elif quick_filter == "Shinies only":
@@ -440,7 +478,7 @@ def render_labelling_tab() -> None:
         for col, card in zip(cols, page_cards[start : start + cols_per_row]):
             with col.container(border=True):
                 if card.get("image_url"):
-                    st.image(card["image_url"], use_container_width=True)
+                    st.image(card["image_url"], width="stretch")
                 clip_val = card.get("clip_text_alignment_score")
                 badges = []
                 if card.get(COL_MAP["is_shiny"]):
@@ -454,7 +492,7 @@ def render_labelling_tab() -> None:
                     badges.append(f"↻{angle}°")
                 clip_label = f"{clip_val:.2f}" if clip_val is not None else "no-CLIP"
                 label = f"{card['card_id']} · {clip_label}" + (f" {' '.join(badges)}" if badges else "")
-                if st.button(label, key=f"card_{card['card_id']}", use_container_width=True):
+                if st.button(label, key=f"card_{card['card_id']}", width="stretch"):
                     st.session_state["selected_card_id"] = card["card_id"]
                     st.session_state["editor_open"] = True
                     st.rerun()

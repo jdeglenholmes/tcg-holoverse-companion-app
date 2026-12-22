@@ -3,19 +3,20 @@ from __future__ import annotations
 from io import BytesIO
 from typing import Callable
 
-import open_clip
 import requests
 import streamlit as st
-import torch
-from PIL import Image
 
 from db import load_cards_missing_clip, update_clip_score
 
 MODEL_NAME = "ViT-B-32"
 PRETRAINED = "laion2b_s34b_b79k"
 
+
 @st.cache_resource(show_spinner="Loading OpenCLIP model...")
 def load_clip_bundle():
+    import open_clip
+    import torch
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, _, preprocess = open_clip.create_model_and_transforms(
         MODEL_NAME, pretrained=PRETRAINED
@@ -24,6 +25,7 @@ def load_clip_bundle():
     model.eval()
     tokenizer = open_clip.get_tokenizer(MODEL_NAME)
     return model, preprocess, tokenizer, device
+
 
 def build_prompt(card: dict) -> str:
     """Construct the text prompt compared against the card art (match your old repo's prompt)."""
@@ -34,7 +36,11 @@ def build_prompt(card: dict) -> str:
         return f"Pokemon TCG card illustration of {name} ({supertype}). {flavor}"
     return f"Pokemon TCG card illustration of {name} ({supertype})"
 
+
 def compute_single_alignment(card: dict, timeout: int = 15) -> float:
+    import torch
+    from PIL import Image
+
     image_url = card.get("image_url")
     if not image_url:
         raise ValueError(f"Card {card.get('card_id')} has no image_url.")
@@ -56,6 +62,7 @@ def compute_single_alignment(card: dict, timeout: int = 15) -> float:
 
     return float(cosine)
 
+
 def score_missing_cards(
     set_ids: list[str] | None = None,
     limit: int = 500,
@@ -64,8 +71,13 @@ def score_missing_cards(
     """Score cards WHERE clip_text_alignment_score IS NULL only."""
     cards = load_cards_missing_clip(set_ids=set_ids, limit=limit)
     total = len(cards)
-    scored, failed = 0, 0
+    if total == 0:
+        return 0, 0
 
+    # Fail fast once if torch/open_clip or pretrained weights cannot be loaded.
+    load_clip_bundle()
+
+    scored, failed = 0, 0
     for idx, card in enumerate(cards, start=1):
         cid = card["card_id"]
         try:

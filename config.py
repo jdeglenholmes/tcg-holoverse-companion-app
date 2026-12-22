@@ -4,7 +4,14 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+def _find_repo_root() -> Path:
+    here = Path(__file__).resolve().parent
+    for candidate in (here, *here.parents):
+        if (candidate / "scripts" / "fetch_data" / "unified_fetch_cards_enrich.py").exists():
+            return candidate
+    return here
+
+REPO_ROOT = _find_repo_root()
 FETCH_SCRIPT = REPO_ROOT / "scripts" / "fetch_data" / "unified_fetch_cards_enrich.py"
 
 # Load root .env then .env.local (local overrides root, matching Next.js convention)
@@ -41,23 +48,31 @@ EDITABLE_COLUMNS: frozenset[str] = frozenset(
     v for k, v in COL_MAP.items() if k != "human_cameo_count" or WRITE_HUMAN_CAMEO_COUNT
 )
 
+def _read_setting(*names: str) -> str:
+    for name in names:
+        val = os.getenv(name)
+        if val and val.strip():
+            return val.strip()
+    try:
+        import streamlit as st
+        for name in names:
+            val = st.secrets.get(name)
+            if val and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    return ""
+
 def get_supabase_credentials() -> tuple[str, str]:
-    """Resolve URL and privileged write key across legacy and modern env names."""
-    url = (
-        os.getenv("SUPABASE_URL")
-        or os.getenv("NEXT_PUBLIC_SUPABASE_URL")
-        or ""
-    ).strip()
-    key = (
-        os.getenv("SUPABASE_SECRET_KEY")
-        or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or ""
-    ).strip()
+    """Resolve URL and privileged write key across env vars and st.secrets."""
+    url = _read_setting("SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL")
+    key = _read_setting("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY")
     if not url or not key:
         raise RuntimeError(
-            "Missing SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in .env / .env.local."
+            "Missing SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) "
+            "in .env, .env.local, or Streamlit Secrets."
         )
     return url, key
 
 def get_admin_passcode() -> str:
-    return os.getenv("LABELLER_PASSCODE", "").strip()
+    return _read_setting("LABELLER_PASSCODE")

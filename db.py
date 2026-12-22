@@ -32,7 +32,7 @@ def _fetch_all(query_builder, page_size: int = 1000) -> list[dict[str, Any]]:
         offset += page_size
     return rows
 
-@st.cache_data(ttl=120, max_size=4)
+@st.cache_data(ttl=120, max_entries=4)
 def load_sets_with_progress() -> pd.DataFrame:
     sb = get_client()
     sets_data = _fetch_all(
@@ -57,7 +57,7 @@ def load_sets_with_progress() -> pd.DataFrame:
 
     df_cards["missing_clip"] = df_cards["clip_text_alignment_score"].isna()
     df_cards["has_cameo"] = (
-        df_cards[COL_MAP["cameo_pokemon"]].apply(lambda x: bool(x))
+        df_cards[COL_MAP["cameo_pokemon"]].apply(lambda x: isinstance(x, list) and len(x) > 0)
         | df_cards[COL_MAP["human_cameo"]].fillna(False).astype(bool)
     )
     agg = (
