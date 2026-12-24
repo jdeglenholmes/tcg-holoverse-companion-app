@@ -18,7 +18,7 @@ from config import (
 
 _CLIP_CARD_COLS = (
     "card_id, set_id, name, supertype, illustrator, "
-    "image_url, flavor_text, clip_text_alignment_score"
+    "image_url, clip_text_alignment_score"
 )
 
 @st.cache_resource
@@ -28,7 +28,7 @@ def get_client() -> Client:
 
 
 def _utc_now_naive_iso() -> str:
-    """Naive UTC timestamp matching public.cards_card_details.updated_at (timestamp without time zone)."""
+    """Naive UTC timestamp matching public.CARD_TABLE.updated_at (timestamp without time zone)."""
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
@@ -247,7 +247,7 @@ def load_cards_for_clip(
             if len(results) >= limit:
                 break
             q = (
-                client.table("cards_card_details")
+                client.table("CARD_TABLE")
                 .select(_CLIP_CARD_COLS)
                 .in_("card_id", chunk)
                 .not_.is_("image_url", "null")
@@ -264,7 +264,7 @@ def load_cards_for_clip(
             while len(results) < limit:
                 page_size = min(500, limit - len(results))
                 q = (
-                    client.table("cards_card_details")
+                    client.table("CARD_TABLE")
                     .select(_CLIP_CARD_COLS)
                     .not_.is_("image_url", "null")
                 )
@@ -321,3 +321,216 @@ def save_image_embedding(
         {"card_id": card_id, "image_embedding": literal}
     ).execute()
     return "inserted"
+
+def update_clip_score_if_null(card_id: str, score: float) -> bool:
+    """Write clip_text_alignment_score ONLY if currently NULL.
+
+    Returns True if updated, False if an existing score was preserved.
+    """
+    resp = (
+        get_client()
+        .table(CARD_TABLE)
+        .update(
+            {
+                "clip_text_alignment_score": round(float(score), 6),
+                "updated_at": _utc_now_naive_iso(),
+            }
+        )
+        .eq("card_id", card_id)
+        .is_("clip_text_alignment_score", "null")
+        .execute()
+    )
+    return bool(resp.data)
+
+
+def _fetch_embedded_card_ids(sb: Client, card_ids: list[str] | None = None) -> set[str]:
+    """Return card_ids that already have a non-null image_embedding (IDs only, no vectors)."""
+    embedded: set[str] = set()
+    if card_ids is not None:
+        for chunk in _chunked(card_ids, size=100):
+            rows = (
+                sb.table("cards_embeddings")
+                .select("card_id")
+                .in_("card_id", chunk)
+                .not_.is_("image_embedding", "null")
+                .execute()
+                .data
+                or []
+            )
+            embedded.update(r["card_id"] for r in rows if r.get("card_id"))
+        return embedded
+
+    rows = _fetch_all(
+        sb.table("cards_embeddings")
+        .select("card_id")
+        .not_.is_("image_embedding", "null")
+        .order("card_id")
+    )
+    return {r["card_id"] for r in rows if r.get("card_id")}
+
+
+def _load_scoped_cards_fallback(
+    sb: Client,
+    set_ids: list[str] | None = None,
+    card_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(batch: list[dict[str, Any]]) -> None:
+        for r in batch:
+            cid = r.get("card_id")
+            img = (r.get("image_url") or "").strip()
+            if cid and img and cid not in seen:
+                seen.add(cid)
+                rows.append(r)
+
+    if card_ids:
+        for chunk in _chunked(card_ids, size=100):
+            data = (
+                sb.table(CARD_TABLE)
+                .select(_CLIP_CARD_COLS)
+                .in_("card_id", chunk)
+                .not_.is_("image_url", "null")
+                .execute()
+                .data
+                or []
+            )
+            _add(data)
+
+    if set_ids:
+        for chunk in _chunked(set_ids, size=100):
+            data = _fetch_all(
+                sb.table(CARD_TABLE)
+                .select(_CLIP_CARD_COLS)
+                .in_("set_id", chunk)
+                .not_.is_("image_url", "null")
+                .order("card_id")
+            )
+            _add(data)
+
+    if not card_ids and not set_ids:
+        data = _fetch_all(
+            sb.table(CARD_TABLE)
+            .select(_CLIP_CARD_COLS)
+            .not_.is_("image_url", "null")
+            .order("card_id")
+        )
+        _add(data)
+
+    return rows
+
+
+@st.cache_data(ttl=120, max_entries=16)
+def get_enrichment_backlog_counts(
+    set_ids: tuple[str, ...] | None = None,
+    card_ids: tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    """Counts of missing (both, clip_only, halfvec_only, total_missing)."""
+    sb = get_client()
+    try:
+        resp = sb.rpc(
+            "get_enrichment_backlog_counts",
+            {
+                "p_set_ids": list(set_ids) if set_ids else None,
+                "p_card_ids": list(card_ids) if card_ids else None,
+            },
+        ).execute()
+        row = (resp.data or [{}])[0]
+        return {
+            "missing_both": int(row.get("missing_both") or 0),
+            "missing_clip_only": int(row.get("missing_clip_only") or 0),
+            "missing_halfvec_only": int(row.get("missing_halfvec_only") or 0),
+            "total_missing": int(row.get("total_missing") or 0),
+        }
+    except APIError:
+        s_list = list(set_ids) if set_ids else None
+        c_list = list(card_ids) if card_ids else None
+        cards = _load_scoped_cards_fallback(sb, set_ids=s_list, card_ids=c_list)
+        all_ids = [c["card_id"] for c in cards] if (s_list or c_list) else None
+        embedded_ids = _fetch_embedded_card_ids(sb, card_ids=all_ids)
+
+        both = clip_only = halfvec_only = 0
+        for c in cards:
+            needs_clip = c.get("clip_text_alignment_score") is None
+            needs_vec = c["card_id"] not in embedded_ids
+            if needs_clip and needs_vec:
+                both += 1
+            elif needs_clip:
+                clip_only += 1
+            elif needs_vec:
+                halfvec_only += 1
+        return {
+            "missing_both": both,
+            "missing_clip_only": clip_only,
+            "missing_halfvec_only": halfvec_only,
+            "total_missing": both + clip_only + halfvec_only,
+        }
+
+
+def load_cards_for_media_enrichment(
+    set_ids: list[str] | None = None,
+    card_ids: list[str] | None = None,
+    limit: int = 250,
+    include_existing: bool = False,
+) -> list[dict[str, Any]]:
+    """Return cards prioritized: both missing -> CLIP only -> halfvec only."""
+    if limit <= 0:
+        return []
+
+    sb = get_client()
+    try:
+        resp = sb.rpc(
+            "get_cards_for_media_enrichment",
+            {
+                "p_set_ids": set_ids or None,
+                "p_card_ids": card_ids or None,
+                "p_limit": limit,
+                "p_include_existing": include_existing,
+            },
+        ).execute()
+        return resp.data or []
+    except APIError:
+        cards = _load_scoped_cards_fallback(sb, set_ids=set_ids, card_ids=card_ids)
+        all_ids = [c["card_id"] for c in cards] if (set_ids or card_ids) else None
+        embedded_ids = _fetch_embedded_card_ids(sb, card_ids=all_ids)
+        explicit_set = set(card_ids or [])
+
+        enriched_rows: list[dict[str, Any]] = []
+        for c in cards:
+            missing_clip = c.get("clip_text_alignment_score") is None
+            missing_vec = c["card_id"] not in embedded_ids
+            if not include_existing and not (missing_clip or missing_vec):
+                continue
+            enriched_rows.append(
+                {
+                    **c,
+                    "needs_clip": include_existing or missing_clip,
+                    "needs_halfvec": include_existing or missing_vec,
+                    "_m_clip": missing_clip,
+                    "_m_vec": missing_vec,
+                }
+            )
+
+        def _sort_key(r: dict[str, Any]):
+            explicit_rank = 0 if r["card_id"] in explicit_set else 1
+            if r["_m_clip"] and r["_m_vec"]:
+                tier = 0
+            elif r["_m_clip"]:
+                tier = 1
+            elif r["_m_vec"]:
+                tier = 2
+            else:
+                tier = 3
+            return (explicit_rank, tier, r.get("set_id") or "", r["card_id"])
+
+        # Sort set_id descending while keeping explicit_rank, tier, card_id ascending
+        enriched_rows.sort(key=lambda r: r["card_id"])
+        enriched_rows.sort(key=lambda r: r.get("set_id") or "", reverse=True)
+        enriched_rows.sort(key=lambda r: (_sort_key(r)[0], _sort_key(r)[1]))
+
+        out = enriched_rows[:limit]
+        for r in out:
+            r.pop("_m_clip", None)
+            r.pop("_m_vec", None)
+        return out

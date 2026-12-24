@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from clip_scorer import (
-    compute_single_alignment,
+    compute_alignment_and_embedding,
     enrich_cards,
     parse_enrichment_targets,
 )
@@ -22,10 +22,13 @@ from config import (
     WRITE_HUMAN_CAMEO_COUNT,
     get_admin_passcode,
 )
+
 from db import (
+    get_enrichment_backlog_counts, 
     load_cards_for_set,
     load_sets_with_progress,
     refresh_all_marts,
+    save_image_embedding,    
     update_card_labels,
     update_clip_score,
 )
@@ -518,6 +521,7 @@ def _reset_all_caches() -> None:
     st.session_state.pop("cards_cache", None)
     load_sets_with_progress.clear()
     load_cards_for_set.clear()
+    get_enrichment_backlog_counts.clear()  
 
 
 # ---------- Single-operator passcode gate (fail-closed) ----------
@@ -655,16 +659,27 @@ def open_card_editor() -> None:
         with cs2:
             st.markdown('<div style="height:6px;"></div>', unsafe_allow_html=True)
             if st.button("Recompute CLIP", key=k("reclip"), width="stretch"):
+                clip_saved = False
                 try:
-                    new_score = compute_single_alignment(card)
+                    new_score, image_vec = compute_alignment_and_embedding(card)
                     update_clip_score(card_id, new_score)
+                    clip_saved = True
                     _apply_local_card_patch(
                         set_id, card_id, {"clip_text_alignment_score": new_score}
                     )
-                    st.toast(f"Saved CLIP score: {new_score:.4f}")
+                    get_enrichment_backlog_counts.clear()
+                    emb_status = save_image_embedding(
+                        card_id, image_vec, overwrite=False
+                    )
+                    st.toast(f"Saved CLIP: {new_score:.4f} (halfvec: {emb_status})")
                     st.rerun(scope="fragment")
                 except Exception as exc:
-                    st.error(f"CLIP error: {exc}")
+                    if clip_saved:
+                        st.error(
+                            f"CLIP score saved ({new_score:.4f}), halfvec write failed: {exc}"
+                        )
+                    else:
+                        st.error(f"CLIP error: {exc}")
 
     with form_col:
         with st.form(key=k("edit_form")):
@@ -1228,8 +1243,8 @@ def render_ingest_tab() -> None:
                     return
 
             if apply_changes and auto_clip:
-                st.markdown("#### Auto-scoring missing CLIP cards")
-                auto_sets, auto_cards = parse_enrichment_targets(target_sets)
+                st.markdown("#### Auto-enriching missing CLIP & halfvec rows")
+                auto_sets = [s.strip() for s in target_sets.split(",") if s.strip()]
                 auto_prog = st.progress(0.0)
                 auto_status = st.empty()
                 auto_errors: list[tuple[str, str]] = []
@@ -1242,31 +1257,31 @@ def render_ingest_tab() -> None:
                     if err:
                         auto_errors.append((cid, err))
 
-                enriched, skipped, failed = enrich_cards(
+                auto_result = enrich_cards(
                     set_ids=auto_sets or None,
-                    card_ids=auto_cards or None,
+                    card_ids=None,
                     limit=500,
                     overwrite=False,
                     progress_cb=_on_auto_progress,
                 )
+
                 auto_prog.empty()
                 auto_status.empty()
                 _reset_all_caches()
 
-                summary = f"Auto-CLIP: {enriched} enriched"
-                if skipped:
-                    summary += f" · {skipped} kept existing embedding"
-                if failed:
-                    summary += f" · {failed} failed"
-                (st.warning if failed else st.success)(summary)
+                auto_msg = f"Auto-enrich: {auto_result.format_line()}"
+                (st.warning if auto_result.failed else st.success)(auto_msg)
                 if auto_errors:
-                    with st.expander(f"Auto-CLIP failed cards ({len(auto_errors)})"):
+                    with st.expander(f"Auto-enrich failed cards ({len(auto_errors)})"):
                         for cid, err in auto_errors:
                             st.markdown(f"- **`{cid}`** — {err}")
 
     with st.container(border=True):
-        st.markdown("### CLIP Enrichment")
-        st.caption("Generates missing alignment scores and 512-d image embeddings.")
+        st.markdown("### CLIP & Embedding Enrichment")
+        st.caption(
+            "Fills cards missing both CLIP score and halfvec first, then cascades to "
+            "single-missing rows without overwriting existing data."
+        )
 
         target_raw = st.text_input(
             "Set IDs or card IDs",
@@ -1275,18 +1290,28 @@ def render_ingest_tab() -> None:
         )
         set_ids, card_ids = parse_enrichment_targets(target_raw)
 
-        if not set_ids and not card_ids:
-            scope_label = "Checks all cards missing a CLIP score."
-        else:
-            parts = []
-            if set_ids:
-                preview = ", ".join(set_ids[:4]) + ("…" if len(set_ids) > 4 else "")
-                parts.append(f"{len(set_ids)} set(s) ({preview})")
-            if card_ids:
-                preview = ", ".join(card_ids[:4]) + ("…" if len(card_ids) > 4 else "")
-                parts.append(f"{len(card_ids)} card(s) ({preview})")
-            scope_label = "Target: " + " and ".join(parts)
-        st.caption(scope_label)
+        set_ids, card_ids = parse_enrichment_targets(target_raw)
+
+        count_slot = st.empty()
+
+        def _render_backlog_caption() -> None:
+            counts = get_enrichment_backlog_counts(
+                set_ids=tuple(sorted(set_ids)) or None,
+                card_ids=tuple(sorted(card_ids)) or None,
+            )
+            scope_prefix = "All cards" if not (set_ids or card_ids) else "Target"
+            if counts["total_missing"] == 0:
+                count_slot.caption(
+                    f"{scope_prefix}: no missing CLIP scores or halfvec embeddings."
+                )
+            else:
+                count_slot.caption(
+                    f"{scope_prefix} missing: **{counts['missing_both']:,}** both · "
+                    f"**{counts['missing_clip_only']:,}** CLIP only · "
+                    f"**{counts['missing_halfvec_only']:,}** halfvec only"
+                )
+
+        _render_backlog_caption()
 
         enrich_clicked = st.button("Enrich", type="primary", key="clip_enrich_btn")
 
@@ -1305,7 +1330,7 @@ def render_ingest_tab() -> None:
                 "Re-enrich existing cards",
                 value=False,
                 key="clip_enrich_overwrite",
-                help="When unchecked, existing scores and non-null image embeddings are never overwritten.",
+                help="When unchecked, existing scores and non-null embeddings are never overwritten.",
             )
 
         if enrich_clicked:
@@ -1328,7 +1353,7 @@ def render_ingest_tab() -> None:
                 if err:
                     errors.append((cid, err))
 
-            enriched, skipped, failed = enrich_cards(
+            result = enrich_cards(
                 set_ids=set_ids or None,
                 card_ids=card_ids or None,
                 limit=max_cards,
@@ -1339,24 +1364,18 @@ def render_ingest_tab() -> None:
             prog.empty()
             status.empty()
             _reset_all_caches()
+            _render_backlog_caption()
 
-            if enriched == 0 and skipped == 0 and failed == 0:
+            if result.total_enriched == 0 and result.kept_existing == 0 and result.failed == 0:
                 if (set_ids or card_ids) and not overwrite:
                     st.info(
-                        "No missing cards matched those IDs. Enable **Re-enrich existing cards** "
-                        "under Options if you want to overwrite them."
+                        "No missing CLIP scores or embeddings matched those IDs. Enable "
+                        "**Re-enrich existing cards** under Options to overwrite them."
                     )
                 else:
                     st.info("No cards matched your selection.")
             else:
-                parts = [f"{enriched} enriched"]
-                if skipped:
-                    parts.append(f"{skipped} kept existing embedding")
-                if failed:
-                    parts.append(f"{failed} failed")
-                summary = " · ".join(parts)
-                (st.warning if failed else st.success)(summary)
-
+                (st.warning if result.failed else st.success)(result.format_line())
                 if errors:
                     with st.expander(f"Failed cards ({len(errors)})"):
                         for cid, err in errors:

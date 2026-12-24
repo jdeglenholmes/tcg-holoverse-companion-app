@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 import math
 import re
 from io import BytesIO
@@ -196,6 +197,67 @@ def parse_enrichment_targets(raw: str) -> tuple[list[str], list[str]]:
 
     return set_ids, card_ids
 
+@dataclass
+class EnrichSummary:
+    both: int = 0
+    clip_only: int = 0
+    halfvec_only: int = 0
+    kept_existing: int = 0
+    failed: int = 0
+
+    @property
+    def total_enriched(self) -> int:
+        return self.both + self.clip_only + self.halfvec_only
+
+    def format_line(self) -> str:
+        parts = []
+        if self.both:
+            parts.append(f"{self.both} both")
+        if self.clip_only:
+            parts.append(f"{self.clip_only} CLIP only")
+        if self.halfvec_only:
+            parts.append(f"{self.halfvec_only} halfvec only")
+        if self.kept_existing:
+            parts.append(f"{self.kept_existing} kept existing")
+        if self.failed:
+            parts.append(f"{self.failed} failed")
+        return " · ".join(parts) if parts else "0 changes"
+
+
+def compute_image_embedding(
+    card: dict,
+    timeout: int | float = DEFAULT_TIMEOUT,
+    *,
+    session: requests.Session | None = None,
+) -> list[float]:
+    """Compute only the normalized 512-d image_embedding (skips encode_text)."""
+    import torch
+
+    cid = _clean_text(card.get("card_id")) or "<unknown>"
+    image_url = _clean_text(card.get("image_url"))
+    if not image_url:
+        raise ValueError(f"Card {cid} has no image_url.")
+
+    img = _fetch_image(image_url, timeout=timeout, session=session)
+    model, preprocess, _, device = load_clip_bundle()
+    image_input = preprocess(img).unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+        img_features = model.encode_image(image_input).float()
+        if img_features.ndim != 2 or img_features.shape[-1] != EMBEDDING_DIM:
+            raise ValueError(
+                f"Unexpected OpenCLIP image feature shape: {tuple(img_features.shape)}"
+            )
+        img_norm = img_features.norm(dim=-1, keepdim=True)
+        norm_val = float(img_norm.item())
+        if not math.isfinite(norm_val) or norm_val == 0.0:
+            raise ValueError("Invalid (zero or non-finite) image feature norm from OpenCLIP")
+        img_features = img_features / img_norm
+        image_vec = [float(x) for x in img_features.squeeze(0).cpu().tolist()]
+
+    _validate_embedding(image_vec)
+    return image_vec
+
 
 def enrich_cards(
     set_ids: list[str] | None = None,
@@ -205,17 +267,15 @@ def enrich_cards(
     progress_cb: ProgressCallback | None = None,
     *,
     timeout: int | float = DEFAULT_TIMEOUT,
-) -> tuple[int, int, int]:
-    """Enrich matching cards with alignment scores and image embeddings.
-
-    Returns (enriched_count, skipped_count, failed_count).
-    """
+) -> EnrichSummary:
+    """Cascade missing BOTH -> CLIP only -> halfvec only without overwriting existing data."""
+    summary = EnrichSummary()
     if limit <= 0:
-        return 0, 0, 0
+        return summary
     if timeout <= 0:
         raise ValueError(f"timeout must be positive, got {timeout!r}")
 
-    cards = db.load_cards_for_clip(
+    cards = db.load_cards_for_media_enrichment(
         set_ids=set_ids or None,
         card_ids=card_ids or None,
         limit=limit,
@@ -223,53 +283,73 @@ def enrich_cards(
     )
     total = len(cards)
     if total == 0:
-        return 0, 0, 0
+        return summary
 
     load_clip_bundle()
-
-    enriched = 0
-    skipped = 0
-    failed = 0
 
     with _build_session() as session:
         for idx, card in enumerate(cards, start=1):
             cid = "<unknown>"
+            clip_written = False
+            vec_written = False
             score: float | None = None
-            score_saved = False
 
             try:
                 cid = _clean_text(card.get("card_id"))
                 if not cid:
                     raise ValueError("Card record is missing card_id.")
 
-                score, image_vec = compute_alignment_and_embedding(
-                    card, timeout=timeout, session=session
-                )
-                db.update_clip_score(cid, score)
-                score_saved = True
+                needs_clip = bool(overwrite or card.get("needs_clip", True))
+                needs_halfvec = bool(overwrite or card.get("needs_halfvec", True))
+                if not needs_clip and not needs_halfvec:
+                    summary.kept_existing += 1
+                    continue
 
-                emb_status = db.save_image_embedding(cid, image_vec, overwrite=overwrite)
-                if emb_status == "skipped" and not overwrite:
-                    skipped += 1
+                if needs_clip:
+                    score, image_vec = compute_alignment_and_embedding(
+                        card, timeout=timeout, session=session
+                    )
+                    if overwrite:
+                        db.update_clip_score(cid, score)
+                        clip_written = True
+                    else:
+                        clip_written = db.update_clip_score_if_null(cid, score)
                 else:
-                    enriched += 1
+                    image_vec = compute_image_embedding(
+                        card, timeout=timeout, session=session
+                    )
+
+                if needs_halfvec:
+                    emb_status = db.save_image_embedding(
+                        cid, image_vec, overwrite=overwrite
+                    )
+                    vec_written = emb_status in {"updated", "inserted"}
+
+                if clip_written and vec_written:
+                    summary.both += 1
+                elif clip_written:
+                    summary.clip_only += 1
+                elif vec_written:
+                    summary.halfvec_only += 1
+                else:
+                    summary.kept_existing += 1
             except Exception as exc:
-                failed += 1
-                err_msg = (
-                    f"alignment saved, embedding write failed: {exc}"
-                    if score_saved
-                    else str(exc)
-                )
-                logger.warning("CLIP enrichment failed for %s: %s", cid, err_msg)
+                summary.failed += 1
+                if clip_written:
+                    err_msg = f"CLIP saved, halfvec write failed: {exc}"
+                elif vec_written:
+                    err_msg = f"halfvec saved, CLIP write failed: {exc}"
+                else:
+                    err_msg = str(exc)
+                logger.warning("Enrichment failed for %s: %s", cid, err_msg)
                 if progress_cb is not None:
-                    progress_cb(idx, total, cid, score if score_saved else None, err_msg)
+                    progress_cb(idx, total, cid, score if clip_written else None, err_msg)
                 continue
 
             if progress_cb is not None:
                 progress_cb(idx, total, cid, score, None)
 
-    return enriched, skipped, failed
-
+    return summary
 def _to_halfvec_literal(vec: list[float]) -> str:
     """Format a validated 512-d float list as a pgvector halfvec literal."""
     _validate_embedding(vec)
