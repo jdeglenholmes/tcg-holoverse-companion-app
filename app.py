@@ -9,7 +9,12 @@ import sys
 import pandas as pd
 import streamlit as st
 
-from clip_scorer import compute_single_alignment, score_missing_cards
+from clip_scorer import (
+    compute_single_alignment,
+    enrich_cards,
+    parse_enrichment_targets,
+)
+
 from config import (
     COL_MAP,
     FETCH_SCRIPT,
@@ -1223,59 +1228,139 @@ def render_ingest_tab() -> None:
                     return
 
             if apply_changes and auto_clip:
-                st.divider()
-                st.markdown("#### Auto-calculating `clip_text_alignment_score` (NULL rows only)")
-                set_list = [s.strip() for s in target_sets.split(",") if s.strip()] or None
-                prog = st.progress(0.0)
-                msg = st.empty()
+                st.markdown("#### Auto-scoring missing CLIP cards")
+                auto_sets, auto_cards = parse_enrichment_targets(target_sets)
+                auto_prog = st.progress(0.0)
+                auto_status = st.empty()
+                auto_errors: list[tuple[str, str]] = []
 
-                def _cb(i: int, total: int, cid: str, score: float | None, err: str | None) -> None:
-                    prog.progress(i / max(total, 1))
+                def _on_auto_progress(
+                    i: int, total: int, cid: str, score: float | None, err: str | None
+                ) -> None:
+                    auto_prog.progress(i / max(total, 1))
+                    auto_status.caption(f"{i} / {total} · {cid}")
                     if err:
-                        msg.warning(f"[{i}/{total}] {cid} failed: {err}")
-                    else:
-                        msg.info(f"[{i}/{total}] {cid} -> {score:.4f}")
+                        auto_errors.append((cid, err))
 
-                try:
-                    scored, failed = score_missing_cards(set_ids=set_list, limit=500, progress_cb=_cb)
-                    _reset_all_caches()
-                    if scored == 0 and failed == 0:
-                        prog.empty()
-                        st.info("No newly inserted cards were missing CLIP scores.")
-                    else:
-                        st.success(f"CLIP batch finished: {scored} scored, {failed} failed.")
-                except Exception as exc:
-                    prog.empty()
-                    st.error(f"CLIP batch aborted: {exc}")
-
-    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
-    with st.container(border=True):
-        st.markdown("#### Standalone CLIP Backfill (NULL rows only)")
-        b1, b2 = st.columns([2, 1])
-        clip_sets_raw = b1.text_input("Limit to set_id(s) (blank = latest missing)", key="clip_only_sets")
-        clip_limit = int(b2.number_input("Max cards per batch", min_value=1, max_value=2000, value=100))
-        if st.button("Score Missing CLIP Rows"):
-            set_list = [s.strip() for s in clip_sets_raw.split(",") if s.strip()] or None
-            prog = st.progress(0.0)
-            msg = st.empty()
-            try:
-                scored, failed = score_missing_cards(
-                    set_ids=set_list,
-                    limit=clip_limit,
-                    progress_cb=lambda i, t, cid, sc, er: (
-                        prog.progress(i / max(t, 1)),
-                        msg.warning(f"{cid}: {er}") if er else msg.info(f"[{i}/{t}] {cid}: {sc:.4f}"),
-                    ),
+                enriched, skipped, failed = enrich_cards(
+                    set_ids=auto_sets or None,
+                    card_ids=auto_cards or None,
+                    limit=500,
+                    overwrite=False,
+                    progress_cb=_on_auto_progress,
                 )
+                auto_prog.empty()
+                auto_status.empty()
                 _reset_all_caches()
-                if scored == 0 and failed == 0:
-                    prog.empty()
-                    st.info("No cards missing CLIP scores matched that filter.")
+
+                summary = f"Auto-CLIP: {enriched} enriched"
+                if skipped:
+                    summary += f" · {skipped} kept existing embedding"
+                if failed:
+                    summary += f" · {failed} failed"
+                (st.warning if failed else st.success)(summary)
+                if auto_errors:
+                    with st.expander(f"Auto-CLIP failed cards ({len(auto_errors)})"):
+                        for cid, err in auto_errors:
+                            st.markdown(f"- **`{cid}`** — {err}")
+
+    with st.container(border=True):
+        st.markdown("### CLIP Enrichment")
+        st.caption("Generates missing alignment scores and 512-d image embeddings.")
+
+        target_raw = st.text_input(
+            "Set IDs or card IDs",
+            placeholder="Leave blank to check all cards — e.g. sv8, sv8pt5 or dp5-61, bw2-65",
+            key="clip_enrich_targets",
+        )
+        set_ids, card_ids = parse_enrichment_targets(target_raw)
+
+        if not set_ids and not card_ids:
+            scope_label = "Checks all cards missing a CLIP score."
+        else:
+            parts = []
+            if set_ids:
+                preview = ", ".join(set_ids[:4]) + ("…" if len(set_ids) > 4 else "")
+                parts.append(f"{len(set_ids)} set(s) ({preview})")
+            if card_ids:
+                preview = ", ".join(card_ids[:4]) + ("…" if len(card_ids) > 4 else "")
+                parts.append(f"{len(card_ids)} card(s) ({preview})")
+            scope_label = "Target: " + " and ".join(parts)
+        st.caption(scope_label)
+
+        enrich_clicked = st.button("Enrich", type="primary", key="clip_enrich_btn")
+
+        with st.expander("Options"):
+            max_cards = int(
+                st.number_input(
+                    "Max cards",
+                    min_value=1,
+                    max_value=2000,
+                    value=250,
+                    step=50,
+                    key="clip_enrich_limit",
+                )
+            )
+            overwrite = st.checkbox(
+                "Re-enrich existing cards",
+                value=False,
+                key="clip_enrich_overwrite",
+                help="When unchecked, existing scores and non-null image embeddings are never overwritten.",
+            )
+
+        if enrich_clicked:
+            if overwrite and not set_ids and not card_ids:
+                st.warning(
+                    "Enter specific set IDs or card IDs before enabling "
+                    "**Re-enrich existing cards**."
+                )
+                return
+
+            prog = st.progress(0.0)
+            status = st.empty()
+            errors: list[tuple[str, str]] = []
+
+            def _on_progress(
+                i: int, total: int, cid: str, score: float | None, err: str | None
+            ) -> None:
+                prog.progress(i / max(total, 1))
+                status.caption(f"{i} / {total} · {cid}")
+                if err:
+                    errors.append((cid, err))
+
+            enriched, skipped, failed = enrich_cards(
+                set_ids=set_ids or None,
+                card_ids=card_ids or None,
+                limit=max_cards,
+                overwrite=overwrite,
+                progress_cb=_on_progress,
+            )
+
+            prog.empty()
+            status.empty()
+            _reset_all_caches()
+
+            if enriched == 0 and skipped == 0 and failed == 0:
+                if (set_ids or card_ids) and not overwrite:
+                    st.info(
+                        "No missing cards matched those IDs. Enable **Re-enrich existing cards** "
+                        "under Options if you want to overwrite them."
+                    )
                 else:
-                    st.success(f"Done: {scored} scored, {failed} failed.")
-            except Exception as exc:
-                prog.empty()
-                st.error(f"CLIP batch aborted: {exc}")
+                    st.info("No cards matched your selection.")
+            else:
+                parts = [f"{enriched} enriched"]
+                if skipped:
+                    parts.append(f"{skipped} kept existing embedding")
+                if failed:
+                    parts.append(f"{failed} failed")
+                summary = " · ".join(parts)
+                (st.warning if failed else st.success)(summary)
+
+                if errors:
+                    with st.expander(f"Failed cards ({len(errors)})"):
+                        for cid, err in errors:
+                            st.markdown(f"- **`{cid}`** — {err}")
 
 
 def main() -> None:

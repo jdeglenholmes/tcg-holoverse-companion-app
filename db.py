@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +16,10 @@ from config import (
     get_supabase_credentials,
 )
 
+_CLIP_CARD_COLS = (
+    "card_id, set_id, name, supertype, illustrator, "
+    "image_url, flavor_text, clip_text_alignment_score"
+)
 
 @st.cache_resource
 def get_client() -> Client:
@@ -202,3 +206,118 @@ def update_clip_score(card_id: str, score: float) -> None:
 def refresh_all_marts() -> None:
     get_client().rpc("refresh_all_marts", {}).execute()
     load_sets_with_progress.clear()
+
+
+
+
+def _chunked(items: list[str], size: int = 100):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def load_cards_for_clip(
+    set_ids: list[str] | None = None,
+    card_ids: list[str] | None = None,
+    limit: int = 250,
+    include_existing: bool = False,
+) -> list[dict]:
+    """Fetch cards for CLIP enrichment, supporting blank (all), set IDs, or card IDs.
+
+    Paginates with .range() so limits above PostgREST's 1,000-row cap still work.
+    """
+    if limit <= 0:
+        return []
+
+    client = get_client()
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    def _append_unique(rows: list[dict]) -> None:
+        for row in rows:
+            cid = row.get("card_id")
+            if cid and cid not in seen:
+                seen.add(cid)
+                results.append(row)
+                if len(results) >= limit:
+                    return
+
+    # 1. Explicit card IDs (fetched first so they aren't truncated behind full sets)
+    if card_ids:
+        for chunk in _chunked(card_ids, size=100):
+            if len(results) >= limit:
+                break
+            q = (
+                client.table("cards_card_details")
+                .select(_CLIP_CARD_COLS)
+                .in_("card_id", chunk)
+                .not_.is_("image_url", "null")
+            )
+            if not include_existing:
+                q = q.is_("clip_text_alignment_score", "null")
+            _append_unique(q.execute().data or [])
+
+    # 2. Set IDs (if provided) — or all cards if neither card_ids nor set_ids were given
+    if len(results) < limit and (set_ids or not card_ids):
+        set_groups = list(_chunked(set_ids, size=100)) if set_ids else [None]
+        for group in set_groups:
+            offset = 0
+            while len(results) < limit:
+                page_size = min(500, limit - len(results))
+                q = (
+                    client.table("cards_card_details")
+                    .select(_CLIP_CARD_COLS)
+                    .not_.is_("image_url", "null")
+                )
+                if group is not None:
+                    q = q.in_("set_id", group)
+                if not include_existing:
+                    q = q.is_("clip_text_alignment_score", "null")
+                q = q.order("set_id", desc=True).order("card_id", desc=False)
+                batch = q.range(offset, offset + page_size - 1).execute().data or []
+                if not batch:
+                    break
+                _append_unique(batch)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
+
+    return results
+
+
+def save_image_embedding(
+    card_id: str,
+    image_vec: list[float],
+    overwrite: bool = False,
+) -> str:
+    """Safely save a 512-d image_embedding using UPDATE -> INSERT (no blind upsert).
+
+    Returns 'updated', 'inserted', or 'skipped'. Never touches text_embedding.
+    """
+    if len(image_vec) != 512 or not all(math.isfinite(v) for v in image_vec):
+        raise ValueError("Refusing to write invalid image_embedding vector.")
+
+    literal = "[" + ",".join(f"{0.0 if v == 0.0 else float(v):.7f}" for v in image_vec) + "]"
+    client = get_client()
+
+    upd = client.table("cards_embeddings").update({"image_embedding": literal}).eq("card_id", card_id)
+    if not overwrite:
+        upd = upd.is_("image_embedding", "null")
+    if upd.execute().data:
+        return "updated"
+
+    if not overwrite:
+        existing = (
+            client.table("cards_embeddings")
+            .select("card_id")
+            .eq("card_id", card_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        if existing:
+            return "skipped"
+
+    client.table("cards_embeddings").insert(
+        {"card_id": card_id, "image_embedding": literal}
+    ).execute()
+    return "inserted"
